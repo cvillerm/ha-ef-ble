@@ -279,6 +279,10 @@ class Connection:
         self._silence_watchdog: asyncio.Task | None = None
         self._last_inbound = time.monotonic()
         self._stage_reading = False
+        # Timers, controls and automations send from different tasks; a lock keeps
+        # their GATT writes from overlapping so frames reach the device in a
+        # deterministic order
+        self._send_lock = asyncio.Lock()
 
         self._logger = ConnectionLogger(self)
         self._state_changed = asyncio.Event()
@@ -1467,9 +1471,10 @@ class Connection:
         if frame_assembler.write_with_response and wait_for_response:
             await self.send_request(to_send, raise_on_failure=raise_on_failure)
         elif self._client is not None and self._client.is_connected:
-            await self._client.write_gatt_char(
-                self._write_characteristic, bytearray(to_send), response=False
-            )
+            async with self._send_lock:
+                await self._client.write_gatt_char(
+                    self._write_characteristic, bytearray(to_send), response=False
+                )
         elif raise_on_failure:
             raise NotConnectedError("Cannot send command: device is not connected")
 
@@ -1535,9 +1540,10 @@ class Connection:
             )
             return
 
-        await self._client.write_gatt_char(
-            self._write_characteristic, bytearray(send_data)
-        )
+        async with self._send_lock:
+            await self._client.write_gatt_char(
+                self._write_characteristic, bytearray(send_data)
+            )
 
     def _get_characteristics(self, char_type: Literal["write", "notify"]):
         assert self._client is not None
