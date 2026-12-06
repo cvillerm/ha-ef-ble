@@ -220,6 +220,10 @@ class Connection:
 
         timeout: int = 20
         bluez_start_notify: bool = False
+        # Inbound silence longer than this on an authenticated link is treated as a
+        # wedged device - one that keeps the GATT link open but stopped sending - and
+        # forces a reconnect, since only a fresh handshake recovers it.
+        silence_timeout: float = 300
 
     _listeners = _ConnectionListeners.create()
 
@@ -272,6 +276,8 @@ class Connection:
         self._auth_task: asyncio.Task | None = None
         self._inbox: asyncio.Queue[bytes | None] | None = None
         self._data_pump: asyncio.Task | None = None
+        self._silence_watchdog: asyncio.Task | None = None
+        self._last_inbound = time.monotonic()
         self._stage_reading = False
 
         self._logger = ConnectionLogger(self)
@@ -1122,10 +1128,13 @@ class Connection:
                     # A dead link's backlog latches errors over the real reason
                     return
 
+                self._last_inbound = time.monotonic()
                 await self._listen_for_data_handler(data)
 
+        self._last_inbound = time.monotonic()
         self._data_pump = self._add_task(pump())
         self._data_pump.add_done_callback(self._data_pump_finished)
+        self._silence_watchdog = self._add_task(self._watch_for_silence(inbox))
 
     def _data_pump_finished(self, task: asyncio.Task) -> None:
         if task is not self._data_pump:
@@ -1144,9 +1153,53 @@ class Connection:
         else:
             self.disconnected()
 
+    async def _watch_for_silence(self, inbox: asyncio.Queue[bytes | None]) -> None:
+        """Reconnect when an authenticated link stops receiving any data.
+
+        A device whose firmware keeps the GATT link open but stops sending trips no
+        other recovery path: writes without response still succeed and no disconnect
+        callback fires. Only a fresh handshake recovers it, so long silence is
+        handled like a lost session.
+        """
+        timeout = self._options.silence_timeout
+        try:
+            while self._inbox is inbox:
+                silence = time.monotonic() - self._last_inbound
+                if silence < timeout:
+                    # Re-check partway into the remaining budget; fresh data moves
+                    # the deadline, so this converges without busy-looping
+                    await asyncio.sleep((timeout - silence) / 2)
+                    continue
+
+                if self._state is not ConnectionState.AUTHENTICATED:
+                    # Pre-auth states have their own timeouts; wait for them to resolve
+                    await asyncio.sleep(timeout)
+                    continue
+
+                self._logger.warning(
+                    "No data received for %.0f s - the link looks wedged, "
+                    "reconnecting for a fresh handshake",
+                    silence,
+                )
+                self._set_state(
+                    ConnectionState.ERROR_TOO_MANY_ERRORS,
+                    TimeoutError(f"No data received for {silence:.0f} s"),
+                )
+                if self.is_connected:
+                    await self._disconnect_client()
+                else:
+                    self.disconnected()
+                return
+        finally:
+            if self._silence_watchdog is asyncio.current_task():
+                self._silence_watchdog = None
+
     async def _stop_data_pump(self) -> None:
         """Retire the pump, waiting briefly for it to finish the packet it is on"""
         pump = self._data_pump
+        watchdog, self._silence_watchdog = self._silence_watchdog, None
+        if watchdog is not None:
+            watchdog.cancel()
         inbox, self._inbox = self._inbox, None
         if inbox is not None:
             inbox.put_nowait(None)
