@@ -22,6 +22,11 @@ class ConnectionTimeout(TimeoutError):
     """Connection timeout reached"""
 
 
+class DatalessCooldownError(Exception):
+    """Reconnect refused while waiting out the cooldown after repeated
+    sessions that never carried device data"""
+
+
 class MaxConnectionAttemptsReached(Exception):
     """Device could not complete initial connection after maximum attempts"""
 

@@ -32,6 +32,7 @@ from .encryption import EncryptionStrategy, Type1Encryption, Type7Encryption
 from .exceptions import (
     AuthErrors,
     ConnectionTimeout,
+    DatalessCooldownError,
     FailedToAuthenticate,
     MaxConnectionAttemptsReached,
     MaxReconnectAttemptsReached,
@@ -224,6 +225,12 @@ class Connection:
         # wedged device - one that keeps the GATT link open but stopped sending - and
         # forces a reconnect, since only a fresh handshake recovers it.
         silence_timeout: float = 300
+        # After this many consecutive authenticated sessions that ended without the
+        # device sending a single data packet, stop reconnecting for the cooldown
+        # below: a device crash-looping on fresh handshakes never recovers while it
+        # is being reconnected, and the paused link is what Home Assistant can see.
+        dataless_session_limit: int = 3
+        dataless_cooldown: float = 300
 
     _listeners = _ConnectionListeners.create()
 
@@ -278,6 +285,12 @@ class Connection:
         self._data_pump: asyncio.Task | None = None
         self._silence_watchdog: asyncio.Task | None = None
         self._last_inbound = time.monotonic()
+        # Session bookkeeping for the data-less cooldown: an authenticated
+        # session that ends without any device data counts against the device
+        self._session_authenticated = False
+        self._session_has_data = False
+        self._dataless_sessions = 0
+        self._dataless_cooldown_until = 0.0
         self._stage_reading = False
         # Timers, controls and automations send from different tasks; a lock keeps
         # their GATT writes from overlapping so frames reach the device in a
@@ -398,6 +411,15 @@ class Connection:
         # connecting, so it has to be let through.
         if self._state.is_connecting and self._state != ConnectionState.RECONNECTING:
             return
+
+        remaining_cooldown = self._dataless_cooldown_until - time.monotonic()
+        if remaining_cooldown > 0:
+            err = DatalessCooldownError(
+                f"device sent no data in {self._dataless_sessions} consecutive "
+                f"sessions; waiting {remaining_cooldown:.0f} s before reconnecting"
+            )
+            self._set_state(ConnectionState.ERROR_TOO_MANY_ERRORS, err)
+            raise err
 
         max_attempts = (
             max_attempts if max_attempts is not None else MAX_CONNECT_ATTEMPTS
@@ -523,6 +545,7 @@ class Connection:
             return
 
         # A dropped BLE link can still own an open D-Bus socket.
+        self._end_session()
         self._start_client_disconnect()
         self._client = None
 
@@ -559,6 +582,29 @@ class Connection:
                     raise exc
 
         self._reconnect_task.add_done_callback(_reconnect_done)
+
+    def _end_session(self) -> None:
+        """Account an ended session for the data-less cooldown."""
+        if self._session_authenticated:
+            if not self._session_has_data:
+                self._dataless_sessions += 1
+                if self._dataless_sessions >= self._options.dataless_session_limit:
+                    self._dataless_cooldown_until = (
+                        time.monotonic() + self._options.dataless_cooldown
+                    )
+                    self._logger.warning(
+                        "Device completed %d sessions without sending any data - "
+                        "not reconnecting for %.0f s",
+                        self._dataless_sessions,
+                        self._options.dataless_cooldown,
+                    )
+            else:
+                # A session that carried data clears both the streak and any
+                # cooldown left over from earlier
+                self._dataless_sessions = 0
+                self._dataless_cooldown_until = 0.0
+        self._session_authenticated = False
+        self._session_has_data = False
 
     async def reconnect(self) -> None:
         # Wait before reconnect
@@ -608,6 +654,10 @@ class Connection:
         if self._client is not None:
             self._set_state(ConnectionState.DISCONNECTING, reason=reason)
         await self._disconnect_client()
+        # The bleak callback may not fire for a link we closed ourselves, so
+        # account the session here; a device-initiated drop already cleared
+        # the flags, making this a no-op in that case
+        self._end_session()
 
         if self._state == ConnectionState.DISCONNECTING:
             self._set_state(ConnectionState.DISCONNECTED, reason=reason)
@@ -1287,6 +1337,13 @@ class Connection:
                     self._logger.info("Auth completed - first data packet received")
                     self._set_state(ConnectionState.AUTHENTICATED)
                     self._connected.set()
+                elif (
+                    self._state is ConnectionState.AUTHENTICATED
+                    and not is_auth_exchange
+                ):
+                    # Any device packet beyond the auth exchange counts as data;
+                    # keepalive pongs (cmd_set 0x35) deliberately do not
+                    self._session_has_data = True
 
                 try:
                     # Processing the packet with specific device
@@ -1611,6 +1668,12 @@ class Connection:
 
         self._state_reason = reason
         self._state = state
+
+        if state is ConnectionState.AUTHENTICATED:
+            # A fresh authenticated session starts here, whoever completes it;
+            # data arriving later marks the session as carrying data
+            self._session_authenticated = True
+            self._session_has_data = False
 
         if state.is_error:
             self._notify_disconnect(exc)
